@@ -259,6 +259,7 @@ mod tests {
                 &clients,
                 &firefox_tabs,
                 "origin-test",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             )
             .await;
         });
@@ -279,7 +280,7 @@ mod tests {
     fn command_post(origin: &str) -> String {
         let body = r#"{"action":"tabs"}"#;
         format!(
-            "POST /api/command HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /api/command HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nX-Agent-Browser-Token: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             host(PORT),
             body.len()
         )

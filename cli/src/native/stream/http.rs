@@ -88,10 +88,28 @@ fn is_authorized_api_request(method: &str, request: &str) -> bool {
 fn api_cors_headers(request: &str) -> String {
     match request_header_value(request, "origin") {
         Some(origin) if is_same_origin_command_request(request) => format!(
-            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nVary: Origin\r\n"
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Agent-Browser-Token, Authorization\r\nVary: Origin\r\n"
         ),
         _ => String::new(),
     }
+}
+
+/// Rejects dangerous launch fields on the HTTP `/api/command` relay so callers
+/// cannot steer the daemon to execute arbitrary binaries, flags, or init scripts.
+fn command_has_forbidden_launch_fields(body: &str) -> Option<&'static str> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let forbidden = ["executablePath", "args", "initScripts"];
+    for field in forbidden {
+        if parsed.get(field).is_some() {
+            return Some(field);
+        }
+        if let Some(settings) = parsed.get("settings").and_then(Value::as_object) {
+            if settings.contains_key(field) {
+                return Some(field);
+            }
+        }
+    }
+    None
 }
 
 async fn write_json_error_response_no_cors(
@@ -111,6 +129,7 @@ async fn write_json_error_response_no_cors(
     let _ = stream.write_all(body.as_bytes()).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_http_request(
     mut stream: tokio::net::TcpStream,
     peeked: &[u8],
@@ -119,6 +138,7 @@ pub(super) async fn handle_http_request(
     clients: &Arc<Mutex<usize>>,
     firefox_tabs: &Arc<FirefoxTabs>,
     session_name: &str,
+    auth_token: &str,
 ) {
     let peeked_len = peeked.len();
     let mut discard = vec![0u8; peeked_len];
@@ -127,7 +147,8 @@ pub(super) async fn handle_http_request(
     let request = String::from_utf8_lossy(peeked);
     let first_line = request.lines().next().unwrap_or("");
     let method = first_line.split_whitespace().next().unwrap_or("GET");
-    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let raw_path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let path = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
 
     if path.starts_with("/api/") && !is_authorized_api_request(method, &request) {
         write_json_error_response_no_cors(
@@ -149,6 +170,17 @@ pub(super) async fn handle_http_request(
             "HTTP/1.1 204 No Content\r\n{cors_headers}Access-Control-Max-Age: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         let _ = stream.write_all(response.as_bytes()).await;
+        return;
+    }
+
+    if path.starts_with("/api/") && !crate::control_token::verify_header_token(&request, auth_token)
+    {
+        write_json_error_response_no_cors(
+            &mut stream,
+            "401 Unauthorized",
+            "Missing or invalid control token.",
+        )
+        .await;
         return;
     }
 
@@ -192,7 +224,16 @@ pub(super) async fn handle_http_request(
         }
 
         if path == "/api/command" {
-            let result = relay_command_to_daemon(session_name, body_str).await;
+            if let Some(field) = command_has_forbidden_launch_fields(body_str) {
+                write_json_error_response_no_cors(
+                    &mut stream,
+                    "403 Forbidden",
+                    &format!("Field '{field}' cannot be set through /api/command."),
+                )
+                .await;
+                return;
+            }
+            let result = relay_command_to_daemon(session_name, body_str, auth_token).await;
             let (status, resp_body) = match result {
                 Ok(resp) => ("200 OK", resp),
                 Err(e) => (
@@ -338,6 +379,7 @@ async fn read_full_body(stream: &mut tokio::net::TcpStream, peeked: &[u8]) -> Op
 pub(super) async fn relay_command_to_daemon(
     session_name: &str,
     body: &str,
+    auth_token: &str,
 ) -> Result<String, String> {
     let mut cmd: Value = serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
 
@@ -350,6 +392,9 @@ pub(super) async fn relay_command_to_daemon(
                 .as_millis()
         );
         cmd["id"] = json!(id);
+    }
+    if let Some(obj) = cmd.as_object_mut() {
+        obj.insert("token".to_string(), json!(auth_token));
     }
 
     let mut json_str = serde_json::to_string(&cmd).map_err(|e| e.to_string())?;
@@ -469,7 +514,17 @@ mod tests {
         assert_eq!(body, expected_body);
     }
 
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     async fn send_request_to_handler(request: &str, session_name: &str) -> String {
+        send_request_to_handler_with_token(request, session_name, TEST_TOKEN).await
+    }
+
+    async fn send_request_to_handler_with_token(
+        request: &str,
+        session_name: &str,
+        token: &str,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let peeked = request.as_bytes().to_vec();
@@ -478,6 +533,7 @@ mod tests {
         let clients = Arc::new(Mutex::new(0));
         let firefox_tabs = Arc::new(FirefoxTabs::default());
         let session_name = session_name.to_string();
+        let token = token.to_string();
 
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -489,6 +545,7 @@ mod tests {
                 &clients,
                 &firefox_tabs,
                 &session_name,
+                &token,
             )
             .await;
         });
@@ -681,7 +738,7 @@ mod tests {
         let daemon_command = spawn_fake_daemon(socket_dir.path(), session_name).await;
         let body = r#"{"action":"tabs"}"#;
         let request = format!(
-            "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nOrigin: http://localhost:7777\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nOrigin: http://localhost:7777\r\nX-Agent-Browser-Token: {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         );
@@ -787,7 +844,7 @@ mod tests {
         let same_origin = api_request(
             "GET",
             "/api/tabs",
-            "Origin: http://localhost:7777\r\nSec-Fetch-Site: same-origin\r\n",
+            &format!("Origin: http://localhost:7777\r\nSec-Fetch-Site: same-origin\r\nX-Agent-Browser-Token: {TEST_TOKEN}\r\n"),
         );
         let response = send_request_to_handler(&same_origin, "x").await;
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
@@ -796,9 +853,9 @@ mod tests {
             "{response}"
         );
 
-        // The dashboard session proxy sends no Origin and no Referer.
-        let proxy = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nConnection: close\r\n\r\n";
-        let response = send_request_to_handler(proxy, "x").await;
+        // The dashboard session proxy sends no Origin and no Referer, and authenticates with the header token.
+        let proxy = format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nX-Agent-Browser-Token: {TEST_TOKEN}\r\nConnection: close\r\n\r\n");
+        let response = send_request_to_handler(&proxy, "x").await;
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         assert!(
             !response.contains("Access-Control-Allow-Origin: *"),
@@ -807,9 +864,71 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn api_routes_reject_missing_invalid_and_query_tokens() {
+        let missing = api_request("GET", "/api/tabs", "Origin: http://localhost:7777\r\n");
+        let response = send_request_to_handler(&missing, "x").await;
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{response}"
+        );
+        assert!(
+            !response.contains("Access-Control-Allow-Origin"),
+            "{response}"
+        );
+
+        let wrong = api_request(
+            "POST",
+            "/api/command",
+            "Origin: http://localhost:7777\r\nX-Agent-Browser-Token: wrong\r\n",
+        );
+        let response = send_request_to_handler(&wrong, "x").await;
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{response}"
+        );
+
+        // Query tokens are intentionally rejected on plain HTTP API routes.
+        let query_token = api_request(
+            "GET",
+            &format!("/api/tabs?token={TEST_TOKEN}"),
+            "Origin: http://localhost:7777\r\n",
+        );
+        let response = send_request_to_handler(&query_token, "x").await;
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{response}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn command_post_rejects_dangerous_launch_fields_even_with_valid_token() {
+        for body in [
+            r#"{"action":"launch","executablePath":"/bin/sh"}"#,
+            r#"{"action":"launch","args":["--no-sandbox"]}"#,
+            r#"{"action":"launch","initScripts":["/tmp/evil.js"]}"#,
+            r#"{"action":"launch","settings":{"executablePath":"/bin/sh"}}"#,
+        ] {
+            let request = format!(
+                "POST /api/command HTTP/1.1\r\nHost: localhost:7777\r\nOrigin: http://localhost:7777\r\nX-Agent-Browser-Token: {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let response = send_request_to_handler(&request, "x").await;
+            assert!(
+                response.starts_with("HTTP/1.1 403 Forbidden"),
+                "body {body} should be forbidden: {response}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn same_origin_session_post_reaches_handler() {
         // `{}` passes the gate and fails inside `spawn_session`, so no browser starts.
-        let request = api_request("POST", "/api/sessions", "Origin: http://localhost:7777\r\n");
+        let request = api_request(
+            "POST",
+            "/api/sessions",
+            &format!("Origin: http://localhost:7777\r\nX-Agent-Browser-Token: {TEST_TOKEN}\r\n"),
+        );
         let response = send_request_to_handler(&request, "x").await;
         assert!(
             response.starts_with("HTTP/1.1 400 Bad Request"),

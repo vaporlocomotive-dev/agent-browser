@@ -189,39 +189,45 @@ fn dashboard_access_token() -> Option<String> {
         .filter(|token| is_valid_dashboard_access_token(token))
 }
 
-fn access_token_matches(request: &str) -> bool {
+fn local_control_token() -> Option<String> {
+    crate::control_token::load_or_create(&get_socket_dir()).ok()
+}
+
+fn is_loopback_host(request: &str) -> bool {
+    request_header_value(request, "host")
+        .map(|host| normalize_host_authority(host, None))
+        .is_some_and(|host| is_loopback_authority(&host))
+}
+
+fn access_token_matches(request: &str, ws_query_target: Option<&str>) -> bool {
     let Ok(allowed_origins) = allowed_dashboard_origins() else {
         return false;
     };
 
-    // Same-origin validation runs before this check. Once it has established a
-    // loopback Host and loopback browser origin, no token is needed. In
-    // particular, never place the external dashboard credential in a cookie on
-    // plain-http localhost, where cookies are shared across ports.
-    if request_header_value(request, "host")
-        .map(|host| normalize_host_authority(host, None))
-        .is_some_and(|host| is_loopback_authority(&host))
-    {
-        return true;
+    if is_loopback_host(request) {
+        let Some(expected) = dashboard_access_token().or_else(local_control_token) else {
+            return false;
+        };
+        let provided = crate::control_token::extract_header_token(request)
+            .or_else(|| ws_query_target.and_then(crate::control_token::extract_query_token));
+        return provided
+            .is_some_and(|provided| crate::control_token::constant_time_eq(&expected, provided));
     }
 
     if allowed_origins.is_empty() {
-        return true;
+        return false;
     }
     dashboard_access_token().as_deref().is_some_and(|expected| {
-        request_access_token(request).is_some_and(|provided| constant_time_eq(expected, provided))
+        let provided = request_access_token(request)
+            .or_else(|| crate::control_token::extract_header_token(request))
+            .or_else(|| ws_query_target.and_then(crate::control_token::extract_query_token));
+        provided.is_some_and(|provided| crate::control_token::constant_time_eq(expected, provided))
     })
 }
 
+#[cfg(test)]
 fn constant_time_eq(expected: &str, provided: &str) -> bool {
-    if expected.len() != provided.len() {
-        return false;
-    }
-    expected
-        .bytes()
-        .zip(provided.bytes())
-        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-        == 0
+    crate::control_token::constant_time_eq(expected, provided)
 }
 
 fn request_access_token(request: &str) -> Option<&str> {
@@ -287,11 +293,12 @@ fn is_same_origin_http_request(request: &str) -> bool {
 /// `AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS` and present the generated access
 /// token, since direct clients can forge Origin and Host headers.
 fn is_same_origin_dashboard_request(request: &str) -> bool {
-    is_same_origin_http_request(request) && access_token_matches(request)
+    is_same_origin_http_request(request) && access_token_matches(request, None)
 }
 
 fn is_authorized_dashboard_websocket_request(request: &str) -> bool {
-    is_same_origin_ws_request(request) && access_token_matches(request)
+    let (_, raw_path) = parse_request_method_and_path(request);
+    is_same_origin_ws_request(request) && access_token_matches(request, Some(raw_path))
 }
 
 /// Parse a dashboard route of the form `/api/session/<port>/<endpoint>`.
@@ -415,8 +422,11 @@ async fn proxy_session_http_route(
         SessionProxyEndpoint::Status => "/api/status",
         SessionProxyEndpoint::Stream => unreachable!("stream routes use the WebSocket proxy"),
     };
+    let token_header = local_control_token()
+        .map(|t| format!("X-Agent-Browser-Token: {t}\r\n"))
+        .unwrap_or_default();
     let request = format!(
-        "GET {upstream_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "GET {upstream_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{token_header}Connection: close\r\n\r\n"
     );
 
     tokio::time::timeout(PROXY_TIMEOUT, async {
@@ -462,8 +472,28 @@ async fn proxy_session_http_route(
 
 /// Bridge a dashboard-origin WebSocket upgrade to the loopback session stream.
 async fn proxy_session_stream(mut stream: tokio::net::TcpStream, port: u16) {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let upstream_url = format!("ws://127.0.0.1:{port}");
-    let (upstream_ws, _) = match tokio_tungstenite::connect_async(&upstream_url).await {
+    let mut request = match upstream_url.into_client_request() {
+        Ok(req) => req,
+        Err(error) => {
+            write_json_error_response_no_cors(
+                &mut stream,
+                "502 Bad Gateway",
+                &format!("Failed to build upstream request for session {port}: {error}"),
+            )
+            .await;
+            return;
+        }
+    };
+    if let Some(token) = local_control_token() {
+        if let Ok(value) = token.parse() {
+            request
+                .headers_mut()
+                .insert(crate::control_token::CONTROL_TOKEN_HEADER, value);
+        }
+    }
+    let (upstream_ws, _) = match tokio_tungstenite::connect_async(request).await {
         Ok(ws) => ws,
         Err(error) => {
             write_json_error_response_no_cors(
@@ -575,7 +605,11 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
         _ => return,
     };
     let peeked_request = String::from_utf8_lossy(&buf[..peeked_len]);
-    let (peeked_method, peeked_path) = parse_request_method_and_path(&peeked_request);
+    let (peeked_method, peeked_raw_path) = parse_request_method_and_path(&peeked_request);
+    let peeked_path = peeked_raw_path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(peeked_raw_path);
 
     if peeked_path.starts_with("/api/session/") {
         let (port, endpoint) = match parse_session_proxy_route(peeked_path) {
@@ -606,11 +640,20 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
                     .await;
                     return;
                 }
-                if !is_authorized_dashboard_websocket_request(&peeked_request) {
+                if !is_same_origin_ws_request(&peeked_request) {
                     write_json_error_response_no_cors(
                         &mut stream,
                         "403 Forbidden",
-                        "Origin or dashboard access token is invalid.",
+                        "Origin is not allowed.",
+                    )
+                    .await;
+                    return;
+                }
+                if !access_token_matches(&peeked_request, Some(peeked_raw_path)) {
+                    write_json_error_response_no_cors(
+                        &mut stream,
+                        "401 Unauthorized",
+                        "Missing or invalid dashboard access token.",
                     )
                     .await;
                     return;
@@ -643,13 +686,14 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     };
 
     let request = String::from_utf8_lossy(&buf[..n]).to_string();
-    let (method, path) = parse_request_method_and_path(&request);
+    let (method, raw_path) = parse_request_method_and_path(&request);
+    let path = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
 
-    if path.starts_with("/api/") && !is_same_origin_dashboard_request(&request) {
+    if path.starts_with("/api/") && !is_same_origin_http_request(&request) {
         write_json_error_response_no_cors(
             &mut stream,
             "403 Forbidden",
-            "Origin, Referer, or dashboard access token is invalid.",
+            "Origin or Referer is invalid.",
         )
         .await;
         return;
@@ -658,6 +702,16 @@ async fn handle_dashboard_connection(mut stream: tokio::net::TcpStream) {
     if method == "OPTIONS" {
         let response = "HTTP/1.1 204 No Content\r\nAccess-Control-Max-Age: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(response.as_bytes()).await;
+        return;
+    }
+
+    if path.starts_with("/api/") && !access_token_matches(&request, None) {
+        write_json_error_response_no_cors(
+            &mut stream,
+            "401 Unauthorized",
+            "Missing or invalid dashboard access token.",
+        )
+        .await;
         return;
     }
 
@@ -1091,13 +1145,17 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn same_origin_dashboard_exec_runs_without_cors() {
-        let _guard = EnvGuard::new(&[]);
+        let guard = EnvGuard::new(&["AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN"]);
+        let token = "c".repeat(64);
+        guard.set("AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN", &token);
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
         let body = r#"{"args":["--version"]}"#;
         let request = dashboard_request(
             "POST",
             "/api/exec",
-            "Origin: http://localhost:4848\r\nContent-Type: application/json\r\n",
+            &format!(
+                "Origin: http://localhost:4848\r\nX-Agent-Browser-Token: {token}\r\nContent-Type: application/json\r\n"
+            ),
             body,
         );
 
@@ -1114,8 +1172,72 @@ mod tests {
         assert_eq!(
             EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
             1,
-            "same-origin request did not reach exec_cli"
+            "same-origin authenticated request did not reach exec_cli"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn loopback_dashboard_requires_token_on_http_and_ws() {
+        let guard = EnvGuard::new(&[
+            "AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS",
+            "AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN",
+        ]);
+        let token = "d".repeat(64);
+        guard.remove("AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS");
+        guard.set("AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN", &token);
+        EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let body = r#"{"args":["--version"]}"#;
+
+        let without_token = dashboard_request(
+            "POST",
+            "/api/exec",
+            "Origin: http://localhost:4848\r\nContent-Type: application/json\r\n",
+            body,
+        );
+        let response = send_request_to_dashboard_handler(&without_token).await;
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{response}"
+        );
+        assert_eq!(
+            EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "tokenless loopback request reached exec_cli"
+        );
+
+        let query_token = dashboard_request(
+            "POST",
+            &format!("/api/exec?token={token}"),
+            "Origin: http://localhost:4848\r\nContent-Type: application/json\r\n",
+            body,
+        );
+        let response = send_request_to_dashboard_handler(&query_token).await;
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{response}"
+        );
+        assert_eq!(
+            EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "query-token loopback HTTP request reached exec_cli"
+        );
+
+        let ws_no_token = "GET /api/session/9222/stream HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nUpgrade: websocket\r\n\r\n";
+        assert!(!is_authorized_dashboard_websocket_request(ws_no_token));
+
+        let ws_with_query_token = format!(
+            "GET /api/session/9222/stream?token={token} HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nUpgrade: websocket\r\n\r\n"
+        );
+        assert!(is_authorized_dashboard_websocket_request(
+            &ws_with_query_token
+        ));
+
+        let ws_with_header_token = format!(
+            "GET /api/session/9222/stream HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nX-Agent-Browser-Token: {token}\r\nUpgrade: websocket\r\n\r\n"
+        );
+        assert!(is_authorized_dashboard_websocket_request(
+            &ws_with_header_token
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1138,7 +1260,10 @@ mod tests {
             body.len(),
         );
         let response = send_request_to_dashboard_handler(&without_token).await;
-        assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{response}"
+        );
         assert_eq!(
             EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -1159,24 +1284,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn loopback_dashboard_does_not_require_external_access_token() {
+    async fn loopback_dashboard_requires_local_or_configured_token() {
         let guard = EnvGuard::new(&[
             "AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS",
             "AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN",
         ]);
+        let token = "a".repeat(64);
         guard.set(
             "AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS",
             "https://dashboard.example.com",
         );
-        guard.set("AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN", &"a".repeat(64));
+        guard.set("AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN", &token);
         EXEC_CLI_INVOCATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
         let body = r#"{"args":["--version"]}"#;
-        let request = format!(
+        let unauth_request = format!(
             "POST /api/exec HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len(),
         );
+        let response = send_request_to_dashboard_handler(&unauth_request).await;
+        assert!(
+            response.starts_with("HTTP/1.1 401 Unauthorized"),
+            "unexpected response: {response}"
+        );
+        assert_eq!(
+            EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "tokenless loopback request reached exec_cli"
+        );
 
-        let response = send_request_to_dashboard_handler(&request).await;
+        let auth_request = format!(
+            "POST /api/exec HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nX-Agent-Browser-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        );
+        let response = send_request_to_dashboard_handler(&auth_request).await;
         assert!(
             response.starts_with("HTTP/1.1 200 OK"),
             "unexpected response: {response}"
@@ -1184,11 +1324,13 @@ mod tests {
         assert_eq!(
             EXEC_CLI_INVOCATIONS.load(std::sync::atomic::Ordering::SeqCst),
             1,
-            "tokenless loopback request did not reach exec_cli"
+            "authenticated loopback request did not reach exec_cli"
         );
 
-        let websocket = "GET /api/session/9222/stream HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nUpgrade: websocket\r\n\r\n";
-        assert!(is_authorized_dashboard_websocket_request(websocket));
+        let websocket = format!(
+            "GET /api/session/9222/stream?token={token} HTTP/1.1\r\nHost: localhost:4848\r\nOrigin: http://localhost:4848\r\nUpgrade: websocket\r\n\r\n"
+        );
+        assert!(is_authorized_dashboard_websocket_request(&websocket));
     }
 
     #[test]
@@ -1346,11 +1488,14 @@ mod tests {
 
     #[test]
     fn ipv6_loopback_dashboard_request_is_authorized() {
-        let _guard = EnvGuard::new(&[]);
-        let request =
-            "GET /api/sessions HTTP/1.1\r\nHost: [::1]:4848\r\nOrigin: http://[::1]:4848\r\n\r\n";
+        let guard = EnvGuard::new(&["AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN"]);
+        let token = "e".repeat(64);
+        guard.set("AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN", &token);
+        let request = format!(
+            "GET /api/sessions HTTP/1.1\r\nHost: [::1]:4848\r\nOrigin: http://[::1]:4848\r\nX-Agent-Browser-Token: {token}\r\n\r\n"
+        );
 
-        assert!(is_same_origin_dashboard_request(request));
+        assert!(is_same_origin_dashboard_request(&request));
     }
 
     #[test]
@@ -1625,6 +1770,12 @@ mod tests {
         assert!(
             request.contains(&format!("Host: 127.0.0.1:{port}")),
             "upstream request did not carry a loopback Host: {request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nx-agent-browser-token: "),
+            "upstream request did not carry control token header: {request}"
         );
         assert!(
             !request.to_ascii_lowercase().contains("\r\norigin:"),

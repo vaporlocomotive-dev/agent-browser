@@ -286,8 +286,17 @@ impl StreamServer {
     ) -> Result<Self, String> {
         let client_slot = Arc::new(RwLock::new(Some(client)));
         let idle_activity = Arc::new(IdleActivity::new());
-        let (server, _) =
-            Self::start_inner(preferred_port, client_slot, session_id, true, idle_activity).await?;
+        let auth_token =
+            crate::control_token::load_or_create(&crate::connection::get_socket_dir())?;
+        let (server, _) = Self::start_inner(
+            preferred_port,
+            client_slot,
+            session_id,
+            true,
+            idle_activity,
+            auth_token,
+        )
+        .await?;
         Ok(server)
     }
 
@@ -304,6 +313,26 @@ impl StreamServer {
         allow_port_fallback: bool,
         idle_activity: Arc<IdleActivity>,
     ) -> Result<(Self, Arc<RwLock<Option<Arc<CdpClient>>>>), String> {
+        let auth_token =
+            crate::control_token::load_or_create(&crate::connection::get_socket_dir())?;
+        Self::start_without_client_with_token(
+            preferred_port,
+            session_id,
+            allow_port_fallback,
+            idle_activity,
+            auth_token,
+        )
+        .await
+    }
+
+    /// Start the stream server without a CDP client using an explicit control token.
+    pub async fn start_without_client_with_token(
+        preferred_port: u16,
+        session_id: String,
+        allow_port_fallback: bool,
+        idle_activity: Arc<IdleActivity>,
+        auth_token: String,
+    ) -> Result<(Self, Arc<RwLock<Option<Arc<CdpClient>>>>), String> {
         let client_slot = Arc::new(RwLock::new(None::<Arc<CdpClient>>));
         Self::start_inner(
             preferred_port,
@@ -311,6 +340,7 @@ impl StreamServer {
             session_id,
             allow_port_fallback,
             idle_activity,
+            auth_token,
         )
         .await
     }
@@ -445,6 +475,7 @@ impl StreamServer {
         session_id: String,
         allow_port_fallback: bool,
         idle_activity: Arc<IdleActivity>,
+        auth_token: String,
     ) -> Result<(Self, Arc<RwLock<Option<Arc<CdpClient>>>>), String> {
         let addr = format!("127.0.0.1:{}", preferred_port);
         let listener = match TcpListener::bind(&addr).await {
@@ -496,6 +527,7 @@ impl StreamServer {
         let session_name_clone = session_id.clone();
         let frame_watch_accept = frame_watch_rx.clone();
         let firefox_live_accept = firefox_live.clone();
+        let auth_token: Arc<str> = Arc::from(auth_token);
         let accept_task = tokio::spawn(async move {
             websocket::accept_loop(
                 listener,
@@ -516,6 +548,7 @@ impl StreamServer {
                 recording_clone,
                 accept_shutdown_rx,
                 session_name_clone,
+                auth_token,
             )
             .await;
         });
@@ -867,6 +900,7 @@ mod tests {
     async fn try_connect_with_origin(
         port: u16,
         origin: &str,
+        token: Option<&str>,
     ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = format!("ws://127.0.0.1:{port}/")
@@ -875,24 +909,32 @@ mod tests {
         request
             .headers_mut()
             .insert("origin", origin.parse().unwrap());
+        if let Some(token) = token {
+            request.headers_mut().insert(
+                crate::control_token::CONTROL_TOKEN_HEADER,
+                token.parse().unwrap(),
+            );
+        }
         tokio_tungstenite::connect_async(request).await.map(|_| ())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn websocket_upgrade_refuses_every_foreign_origin_and_allows_same_origin() {
         use super::origin::invariant::{refused_origins, same_origin};
-        let (server, _slot) = StreamServer::start_without_client(
+        let token = crate::control_token::generate_token().unwrap();
+        let (server, _slot) = StreamServer::start_without_client_with_token(
             0,
             "origin-policy".to_string(),
             true,
             Arc::new(IdleActivity::new()),
+            token.clone(),
         )
         .await
         .expect("server start");
         let port = server.port();
 
         for origin in refused_origins(port) {
-            let result = try_connect_with_origin(port, &origin).await;
+            let result = try_connect_with_origin(port, &origin, Some(&token)).await;
             assert!(
                 matches!(
                     result,
@@ -902,10 +944,28 @@ mod tests {
                 "{origin} must be refused with 403: {result:?}"
             );
         }
-        try_connect_with_origin(port, &same_origin(port))
+
+        // Missing or wrong token on same-origin upgrade must fail with 401.
+        for bad_token in [None, Some("deadbeef")] {
+            let result = try_connect_with_origin(port, &same_origin(port), bad_token).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(tokio_tungstenite::tungstenite::Error::Http(ref response))
+                        if response.status() == 401
+                ),
+                "bad token {bad_token:?} must be refused with 401: {result:?}"
+            );
+        }
+
+        try_connect_with_origin(port, &same_origin(port), Some(&token))
             .await
-            .expect("same origin connects");
-        connect_client(port).await;
+            .expect("same origin with valid header token connects");
+
+        // Query token is accepted on WebSocket upgrade for browser clients.
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?token={token}"))
+            .await
+            .expect("valid query token connects");
 
         server.shutdown().await;
     }
@@ -943,10 +1003,21 @@ mod tests {
     }
 
     async fn connect_client_to(port: u16, target: &str) -> WsClient {
-        let (ws, _) =
-            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}{}", port, target))
-                .await
-                .expect("client connect");
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://127.0.0.1:{}{}", port, target)
+            .into_client_request()
+            .unwrap();
+        if let Ok(token) =
+            crate::control_token::load_or_create(&crate::connection::get_socket_dir())
+        {
+            request.headers_mut().insert(
+                crate::control_token::CONTROL_TOKEN_HEADER,
+                token.parse().unwrap(),
+            );
+        }
+        let (ws, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("client connect");
         ws
     }
 

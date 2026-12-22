@@ -1,3 +1,5 @@
+import { getDashboardAuthHeaders } from "@/lib/dashboard-routes";
+
 export interface ExecResult {
   success: boolean;
   exit_code: number | null;
@@ -9,7 +11,7 @@ export async function execCommand(args: string[]): Promise<ExecResult> {
   try {
     const resp = await fetch("/api/exec", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...getDashboardAuthHeaders() },
       body: JSON.stringify({ args }),
     });
     return resp.json();
@@ -31,7 +33,7 @@ export async function killSession(session: string): Promise<{ success: boolean; 
   try {
     const resp = await fetch("/api/kill", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...getDashboardAuthHeaders() },
       body: JSON.stringify({ session }),
     });
     return resp.json();

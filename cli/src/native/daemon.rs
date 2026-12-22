@@ -20,6 +20,7 @@ use super::state;
 use super::stream::{IdleActivity, StreamServer};
 use crate::admission;
 use crate::connection::INTERNAL_DAEMON_SHUTDOWN_ACTION;
+use crate::control_token;
 use crate::session_files::{owns_session, remove_daemon_files, SessionFile};
 use crate::session_settings::{FsStore, Running, SecurityView, Store, DEFAULT_IDLE_TIMEOUT_MS};
 use crate::validation::{is_valid_session_name, session_name_error};
@@ -38,9 +39,18 @@ pub async fn run_daemon(session: &str) {
     }
 
     let socket_dir = get_daemon_socket_dir();
-    if !socket_dir.exists() {
-        let _ = fs::create_dir_all(&socket_dir);
+    if let Err(e) = control_token::ensure_private_dir(&socket_dir) {
+        eprintln!("Failed to create socket directory: {}", e);
+        process::exit(1);
     }
+
+    let control_token: Arc<str> = match control_token::load_or_create(&socket_dir) {
+        Ok(token) => Arc::from(token),
+        Err(e) => {
+            eprintln!("Failed to initialize control token: {}", e);
+            process::exit(1);
+        }
+    };
 
     // A stored security setting that cannot be used must stop the start with a
     // message the parent can show, so this runs before stderr goes away.
@@ -107,9 +117,18 @@ pub async fn run_daemon(session: &str) {
     // published so nothing is written to a pipe the parent may have dropped.
     #[cfg(unix)]
     if env::var("AGENT_BROWSER_DEBUG").is_ok() {
+        use std::os::unix::fs::OpenOptionsExt;
         let log_path = SessionFile::Log.path_in(&socket_dir, session);
-        if let Ok(file) = fs::File::create(&log_path) {
+        if let Ok(file) = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&log_path)
+        {
             use std::os::unix::io::IntoRawFd;
+            let _ = control_token::set_private_mode(&log_path);
             let fd = file.into_raw_fd();
             unsafe {
                 libc::dup2(fd, 2);
@@ -140,18 +159,18 @@ pub async fn run_daemon(session: &str) {
     }
 
     let pid_path = SessionFile::Pid.path_in(&socket_dir, session);
-    let _ = fs::write(&pid_path, process::id().to_string());
+    let _ = control_token::write_private_file(&pid_path, process::id().to_string().as_bytes());
 
     let version_path = SessionFile::Version.path_in(&socket_dir, session);
-    let _ = fs::write(&version_path, env!("CARGO_PKG_VERSION"));
+    let _ = control_token::write_private_file(&version_path, env!("CARGO_PKG_VERSION").as_bytes());
 
     // A daemon that a `close` started runs without the ceiling. The marker
     // says so while it runs, so a later command for the session applies the
     // ceiling again instead of keeping an uncapped daemon for good.
     if env::var(admission::CLOSE_EXEMPT_ENV).is_ok() {
-        let _ = fs::write(
-            SessionFile::Exempt.path_in(&socket_dir, session),
-            process::id().to_string(),
+        let _ = control_token::write_private_file(
+            &SessionFile::Exempt.path_in(&socket_dir, session),
+            process::id().to_string().as_bytes(),
         );
     }
 
@@ -200,17 +219,21 @@ pub async fn run_daemon(session: &str) {
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    match StreamServer::start_without_client(
+    match StreamServer::start_without_client_with_token(
         preferred_port,
         session.to_string(),
         true,
         idle_activity.clone(),
+        control_token.to_string(),
     )
     .await
     {
         Ok((stream_server, client_slot)) => {
             stream_client = Some(client_slot.clone());
-            if let Err(e) = fs::write(&stream_path, stream_server.port().to_string()) {
+            if let Err(e) = control_token::write_private_file(
+                &stream_path,
+                stream_server.port().to_string().as_bytes(),
+            ) {
                 let _ = writeln!(std::io::stderr(), "Failed to write .stream file: {}", e);
             }
             stream_server_instance = Some(Arc::new(stream_server));
@@ -230,6 +253,7 @@ pub async fn run_daemon(session: &str) {
         idle_activity,
         autosave_interval_ms,
         Startup { settings, store },
+        control_token,
     )
     .await;
 
@@ -269,15 +293,23 @@ async fn bind_listener(
     }
     let pending = pending_socket_path(socket_path);
     let _ = fs::remove_file(&pending);
-    tokio::net::UnixListener::bind(&pending).map_err(|e| format!("Failed to bind socket: {}", e))
+    let listener = tokio::net::UnixListener::bind(&pending)
+        .map_err(|e| format!("Failed to bind socket: {}", e))?;
+    if let Err(e) = control_token::set_private_mode(&pending) {
+        let _ = fs::remove_file(&pending);
+        return Err(format!("Failed to set socket permissions: {}", e));
+    }
+    Ok(listener)
 }
 
 /// Makes the bound socket reachable at its session path. The rename is atomic
 /// and the listener keeps accepting on the renamed socket.
 #[cfg(unix)]
 fn publish_listener(socket_path: &std::path::Path) -> Result<(), String> {
-    fs::rename(pending_socket_path(socket_path), socket_path)
-        .map_err(|e| format!("Failed to publish socket: {}", e))
+    let pending = pending_socket_path(socket_path);
+    control_token::set_private_mode(&pending)
+        .map_err(|e| format!("Failed to set socket permissions: {}", e))?;
+    fs::rename(&pending, socket_path).map_err(|e| format!("Failed to publish socket: {}", e))
 }
 
 /// Binds the listening endpoint without touching a live daemon's files. A port
@@ -301,15 +333,12 @@ async fn bind_listener(
         }
     }
 
-    // Try the hash-derived port first; if it is blocked (e.g. Windows Hyper-V
-    // excluded port range), fall back to an OS-assigned ephemeral port.
-    let preferred_port = get_port_for_session(session);
-    match TcpListener::bind(format!("127.0.0.1:{}", preferred_port)).await {
-        Ok(l) => Ok(l),
-        Err(_) => TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("Failed to bind TCP: {}", e)),
-    }
+    // Always bind an OS-assigned ephemeral loopback port rather than a
+    // predictable hash-derived port; callers discover it via the .port file
+    // and must authenticate with the control token.
+    TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Failed to bind TCP: {}", e))
 }
 
 /// Stores the security settings again once the daemon is reachable. A
@@ -345,6 +374,7 @@ fn autosave_interval_ms_from_env() -> u64 {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 async fn run_socket_server(
     listener: tokio::net::UnixListener,
     session: &str,
@@ -353,6 +383,7 @@ async fn run_socket_server(
     idle_activity: Arc<IdleActivity>,
     autosave_interval_ms: u64,
     startup: Startup,
+    control_token: Arc<str>,
 ) -> Result<(), String> {
     // Auto-shutdown the daemon after this many ms of inactivity (no commands
     // or dashboard input received). Applies a default when
@@ -398,8 +429,9 @@ async fn run_socket_server(
                         let state = state.clone();
                         let idle_activity = idle_activity.clone();
                         let close = close.clone();
+                        let control_token = control_token.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, state, idle_activity, close).await;
+                            handle_connection(stream, state, idle_activity, close, control_token).await;
                         });
                     }
                     Err(e) => {
@@ -491,6 +523,7 @@ async fn run_socket_server(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 async fn run_socket_server(
     listener: tokio::net::TcpListener,
     session: &str,
@@ -499,6 +532,7 @@ async fn run_socket_server(
     idle_activity: Arc<IdleActivity>,
     autosave_interval_ms: u64,
     startup: Startup,
+    control_token: Arc<str>,
 ) -> Result<(), String> {
     // Auto-shutdown the daemon after this many ms of inactivity (no commands
     // or dashboard input received). Applies a default when
@@ -516,7 +550,7 @@ async fn run_socket_server(
         .port();
 
     let port_path = SessionFile::Port.path_in(&get_daemon_socket_dir(), session);
-    let _ = fs::write(&port_path, actual_port.to_string());
+    let _ = control_token::write_private_file(&port_path, actual_port.to_string().as_bytes());
     repair_stored_security(store.as_ref(), &security);
 
     let state: std::sync::Arc<tokio::sync::Mutex<DaemonState>> =
@@ -551,8 +585,9 @@ async fn run_socket_server(
                         let state = state.clone();
                         let idle_activity = idle_activity.clone();
                         let close = close.clone();
+                        let control_token = control_token.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, state, idle_activity, close).await;
+                            handle_connection(stream, state, idle_activity, close, control_token).await;
                         });
                     }
                     Err(e) => {
@@ -708,6 +743,7 @@ async fn handle_connection<S>(
     state: std::sync::Arc<tokio::sync::Mutex<DaemonState>>,
     idle_activity: Arc<IdleActivity>,
     close: Arc<CloseHandshake>,
+    control_token: Arc<str>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -729,7 +765,7 @@ async fn handle_connection<S>(
                     break;
                 }
 
-                let cmd: Value = match serde_json::from_str(trimmed) {
+                let mut cmd: Value = match serde_json::from_str(trimmed) {
                     Ok(v) => v,
                     Err(e) => {
                         let err = serde_json::json!({
@@ -742,6 +778,27 @@ async fn handle_connection<S>(
                         continue;
                     }
                 };
+
+                let token_valid =
+                    cmd.get("token")
+                        .and_then(Value::as_str)
+                        .is_some_and(|provided| {
+                            control_token::constant_time_eq(&control_token, provided)
+                        });
+                if !token_valid {
+                    let err = serde_json::json!({
+                        "success": false,
+                        "error": "Unauthorized: missing or invalid control token",
+                        "code": "unauthorized",
+                    });
+                    let mut resp = serde_json::to_string(&err).unwrap_or_default();
+                    resp.push('\n');
+                    let _ = writer.write_all(resp.as_bytes()).await;
+                    continue;
+                }
+                if let Some(obj) = cmd.as_object_mut() {
+                    obj.remove("token");
+                }
 
                 idle_activity.mark();
 
@@ -874,7 +931,7 @@ fn get_daemon_socket_dir() -> PathBuf {
     crate::connection::get_socket_dir()
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn get_port_for_session(session: &str) -> u16 {
     crate::connection::get_port_for_session(session)
 }
@@ -1192,6 +1249,97 @@ mod tests {
     /// was created **inside** the loop, so each drain tick dropped the
     /// in-progress sleep and replaced it with a fresh one – the timer
     /// could never reach its deadline.
+    #[tokio::test]
+    async fn test_handle_connection_rejects_missing_and_invalid_token_without_executing() {
+        let token: Arc<str> = Arc::from(control_token::generate_token().unwrap());
+        let state = Arc::new(tokio::sync::Mutex::new(DaemonState::new()));
+        let idle = Arc::new(IdleActivity::new());
+        let close = Arc::new(CloseHandshake::default());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_connection(stream, state, idle, close, token).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // Send unauthenticated launch envelope with dangerous fields and wrong token.
+        client
+            .write_all(
+                br#"{"id":"1","action":"launch","executablePath":"/bin/sh","args":["--bad"],"initScripts":["/tmp/x.js"]}
+{"id":"2","action":"launch","token":"wrong","executablePath":"/bin/sh"}
+"#,
+            )
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut buf = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut client, &mut buf)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let lines: Vec<Value> = buf
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        for resp in lines {
+            assert_eq!(resp["success"], false);
+            assert_eq!(resp["code"], "unauthorized");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_connection_accepts_valid_token() {
+        let raw_token = control_token::generate_token().unwrap();
+        let token: Arc<str> = Arc::from(raw_token.as_str());
+        let state = Arc::new(tokio::sync::Mutex::new(DaemonState::new()));
+        let idle = Arc::new(IdleActivity::new());
+        let close = Arc::new(CloseHandshake::default());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_connection(stream, state, idle, close, token).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let cmd = format!(r#"{{"id":"ok","action":"tabs","token":"{raw_token}"}}"#);
+        client.write_all(cmd.as_bytes()).await.unwrap();
+        client.write_all(b"\n").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut buf = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut client, &mut buf)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let resp: Value = serde_json::from_str(buf.trim()).unwrap();
+        assert_ne!(
+            resp.get("code").and_then(Value::as_str),
+            Some("unauthorized")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_unix_socket_mode_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("perm.sock");
+        let _listener = bind_listener(dir.path(), &socket_path, "perm")
+            .await
+            .unwrap();
+        publish_listener(&socket_path).unwrap();
+        let mode = fs::metadata(&socket_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     #[tokio::test]
     async fn test_idle_timeout_fires_despite_drain_interval() {
         let idle_timeout_ms: u64 = 1000;

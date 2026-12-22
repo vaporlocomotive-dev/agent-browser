@@ -1819,8 +1819,9 @@ async fn e2e_stream_command_requires_same_origin_before_daemon_relay() {
         "cross-origin command request reached daemon relay"
     );
 
+    let control_token = crate::control_token::load_or_create(socket_dir.path()).unwrap();
     let same_origin_request = format!(
-        "POST /api/command HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /api/command HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nX-Agent-Browser-Token: {control_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         body.len(),
         body
     );

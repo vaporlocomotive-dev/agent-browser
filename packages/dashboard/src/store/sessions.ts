@@ -5,7 +5,11 @@ import { useCallback, useEffect, useRef } from "react";
 import { useAtomCallback } from "jotai/utils";
 import type { SessionInfo } from "@/types";
 import { type ExecResult, execCommand, killSession, sessionArgs } from "@/lib/exec";
-import { getDashboardApiPath, getSessionTabsPath } from "@/lib/dashboard-routes";
+import {
+  getDashboardApiPath,
+  getDashboardAuthHeaders,
+  getSessionTabsPath,
+} from "@/lib/dashboard-routes";
 import { tabCacheAtom, engineCacheAtom } from "@/store/tabs";
 import { disposeChat } from "@/store/chat";
 import { streamTabsAtom, streamEngineAtom } from "@/store/stream";
@@ -217,7 +221,9 @@ export function useSessionsSync(pollInterval = 5000) {
     useCallback(
       async (get, set) => {
         try {
-          const resp = await fetch(getSessionsUrl());
+          const resp = await fetch(getSessionsUrl(), {
+            headers: getDashboardAuthHeaders(),
+          });
           if (resp.ok) {
             failCountRef.current = 0;
             const data: SessionInfo[] = await resp.json();
@@ -253,7 +259,9 @@ export function useSessionsSync(pollInterval = 5000) {
             // Poll tabs for all sessions
             for (const s of data) {
               try {
-                const tabsResp = await fetch(getSessionTabsPath(s.port)).catch(
+                const tabsResp = await fetch(getSessionTabsPath(s.port), {
+                  headers: getDashboardAuthHeaders(),
+                }).catch(
                   () => null,
                 );
                 if (tabsResp?.ok) {
