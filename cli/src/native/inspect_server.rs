@@ -24,6 +24,7 @@ static ATTACH_ID: AtomicI64 = AtomicI64::new(-1000);
 ///   `sessionId` so the DevTools frontend sees a page-level view
 pub struct InspectServer {
     port: u16,
+    token: String,
     _handle: tokio::task::JoinHandle<()>,
 }
 
@@ -38,6 +39,7 @@ impl InspectServer {
         target_id: String,
         chrome_host_port: String,
     ) -> Result<Self, String> {
+        let token = crate::control_token::generate_token()?;
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("Failed to bind inspect server: {}", e))?;
@@ -47,6 +49,7 @@ impl InspectServer {
             .port();
 
         let proxy = Arc::new(proxy_handle);
+        let token_arc: Arc<str> = Arc::from(token.as_str());
 
         let handle = tokio::spawn(accept_loop(
             listener,
@@ -54,16 +57,27 @@ impl InspectServer {
             target_id,
             chrome_host_port,
             port,
+            token_arc,
         ));
 
         Ok(Self {
             port,
+            token,
             _handle: handle,
         })
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Authenticated local entrypoint URL to open in a browser.
+    pub fn entry_url(&self) -> String {
+        format!("http://127.0.0.1:{}/?token={}", self.port, self.token)
     }
 
     pub fn shutdown(self) {
@@ -77,6 +91,7 @@ async fn accept_loop(
     target_id: String,
     chrome_host_port: String,
     proxy_port: u16,
+    token: Arc<str>,
 ) {
     loop {
         let (stream, _) = match listener.accept().await {
@@ -87,9 +102,10 @@ async fn accept_loop(
         let proxy = proxy.clone();
         let tid = target_id.clone();
         let chp = chrome_host_port.clone();
+        let token = token.clone();
 
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, proxy, tid, chp, proxy_port).await {
+            if let Err(e) = handle_connection(stream, proxy, tid, chp, proxy_port, token).await {
                 let _ = writeln!(std::io::stderr(), "[inspect] connection error: {}", e);
             }
         });
@@ -102,24 +118,31 @@ async fn handle_connection(
     target_id: String,
     chrome_host_port: String,
     proxy_port: u16,
+    token: Arc<str>,
 ) -> Result<(), String> {
     // Peek at the request line to determine routing WITHOUT consuming bytes.
     // This is critical: tokio_tungstenite::accept_async needs to read the full
     // HTTP upgrade request itself, so we must not consume anything for WS paths.
-    let mut peek_buf = [0u8; 32];
+    let mut peek_buf = [0u8; 256];
     let n = stream
         .peek(&mut peek_buf)
         .await
         .map_err(|e| e.to_string())?;
     let peek = String::from_utf8_lossy(&peek_buf[..n]);
+    let target = peek
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("");
+    let path = target.split(['?', '#']).next().unwrap_or(target);
 
-    if peek.starts_with("GET /ws") {
-        return handle_ws_proxy(stream, proxy, target_id, chrome_host_port).await;
+    if path == "/ws" || path.starts_with("/ws/") {
+        return handle_ws_proxy(stream, proxy, target_id, chrome_host_port, token).await;
     }
 
-    if peek.starts_with("GET / ") {
+    if peek.starts_with("GET ") && path == "/" {
         let buf_reader = BufReader::new(stream);
-        return handle_http_redirect(buf_reader, chrome_host_port, proxy_port).await;
+        return handle_http_redirect(buf_reader, chrome_host_port, proxy_port, &token).await;
     }
 
     // Unknown request -- consume and respond 404
@@ -140,21 +163,39 @@ async fn handle_http_redirect(
     buf_reader: BufReader<tokio::net::TcpStream>,
     chrome_host_port: String,
     proxy_port: u16,
+    expected_token: &str,
 ) -> Result<(), String> {
     let mut br = buf_reader;
     let mut total_bytes = 0usize;
+    let mut request_head = String::new();
     loop {
         let mut line = String::new();
         let n = br.read_line(&mut line).await.map_err(|e| e.to_string())?;
         total_bytes += n;
+        request_head.push_str(&line);
         if line == "\r\n" || line == "\n" || line.is_empty() || total_bytes > MAX_HEADER_BYTES {
             break;
         }
     }
 
+    let target = request_head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let mut stream = br.into_inner();
+    if !crate::control_token::verify_header_or_query_token(&request_head, target, expected_token) {
+        let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream
+            .write_all(resp.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
     let location = format!(
-        "http://{}/devtools/devtools_app.html?ws=127.0.0.1:{}/ws",
-        chrome_host_port, proxy_port
+        "http://{}/devtools/devtools_app.html?ws=127.0.0.1:{}/ws/{}",
+        chrome_host_port, proxy_port, expected_token
     );
     let body = format!(
         "<html><body>Redirecting to <a href=\"{url}\">{url}</a></body></html>",
@@ -166,12 +207,45 @@ async fn handle_http_redirect(
         body.len(),
         body
     );
-    let mut stream = br.into_inner();
     stream
         .write_all(resp.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn inspect_ws_token_from_request(req: &Request) -> Option<&str> {
+    if let Some(tok) = req
+        .headers()
+        .get(crate::control_token::CONTROL_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok);
+    }
+    if let Some(tok) = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let (scheme, cred) = v.split_once(' ')?;
+            let cred = cred.trim();
+            (scheme.eq_ignore_ascii_case("bearer") && !cred.is_empty()).then_some(cred)
+        })
+    {
+        return Some(tok);
+    }
+    if let Some(tok) = req
+        .uri()
+        .path_and_query()
+        .and_then(|pq| crate::control_token::extract_query_token(pq.as_str()))
+    {
+        return Some(tok);
+    }
+    req.uri()
+        .path()
+        .strip_prefix("/ws/")
+        .filter(|s| !s.is_empty() && !s.contains('/'))
 }
 
 #[allow(clippy::result_large_err)]
@@ -180,18 +254,27 @@ async fn handle_ws_proxy(
     proxy: Arc<InspectProxyHandle>,
     target_id: String,
     chrome_host_port: String,
+    expected_token: Arc<str>,
 ) -> Result<(), String> {
     let ws_stream = tokio_tungstenite::accept_hdr_async(stream, |req: &Request, resp: Response| {
         let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
-        if inspect_origin_allowed(origin, &chrome_host_port) {
-            Ok(resp)
-        } else {
+        if !inspect_origin_allowed(origin, &chrome_host_port) {
             let err: ErrorResponse = Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .body(Some("Forbidden".to_string()))
                 .unwrap();
-            Err(err)
+            return Err(err);
         }
+        let token_ok = inspect_ws_token_from_request(req)
+            .is_some_and(|tok| crate::control_token::constant_time_eq(&expected_token, tok));
+        if !token_ok {
+            let err: ErrorResponse = Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .body(Some("Unauthorized".to_string()))
+                .unwrap();
+            return Err(err);
+        }
+        Ok(resp)
     })
     .await
     .map_err(|e| format!("WebSocket handshake failed: {}", e))?;
@@ -460,6 +543,79 @@ mod tests {
             .await
             .expect("a lagged channel must not abort the attach wait");
         assert_eq!(session_id, "sid-1");
+    }
+
+    #[tokio::test]
+    async fn test_inspect_server_requires_token_on_http_and_ws() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let (raw_tx, _) = tokio::sync::broadcast::channel::<RawCdpMessage>(4);
+        let handle = InspectProxyHandle::test_stub(raw_tx).await.unwrap();
+        let server =
+            InspectServer::start(handle, "target-1".to_string(), "127.0.0.1:9222".to_string())
+                .await
+                .expect("inspect server start");
+        let port = server.port();
+        let token = server.token().to_string();
+
+        // HTTP redirect without token must return 401.
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        client
+            .write_all(format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 401 Unauthorized"), "{resp}");
+
+        // HTTP redirect with valid token redirects to /ws/<token>.
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        client
+            .write_all(
+                format!("GET /?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 302 Found"), "{resp}");
+        assert!(resp.contains(&format!("/ws/{token}")), "{resp}");
+
+        // WS without token must fail with 401.
+        let err = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws"))
+            .await
+            .expect_err("tokenless inspect ws must fail");
+        assert!(
+            matches!(
+                err,
+                tokio_tungstenite::tungstenite::Error::Http(ref r) if r.status() == 401
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // WS with wrong origin must fail with 403 even with valid token.
+        let mut bad_origin_req = format!("ws://127.0.0.1:{port}/ws/{token}")
+            .into_client_request()
+            .unwrap();
+        bad_origin_req
+            .headers_mut()
+            .insert("origin", "https://evil.example".parse().unwrap());
+        let err = tokio_tungstenite::connect_async(bad_origin_req)
+            .await
+            .expect_err("foreign origin inspect ws must fail");
+        assert!(
+            matches!(
+                err,
+                tokio_tungstenite::tungstenite::Error::Http(ref r) if r.status() == 403
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        server.shutdown();
     }
 
     #[tokio::test]

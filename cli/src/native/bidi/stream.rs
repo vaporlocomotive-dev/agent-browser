@@ -751,8 +751,10 @@ mod tests {
         let mut client = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
             .await
             .expect("api should connect");
+        let token = crate::control_token::load_or_create(&crate::connection::get_socket_dir())
+            .expect("control token");
         let request = format!(
-            "GET /api/tabs HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            "GET /api/tabs HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Agent-Browser-Token: {token}\r\n\r\n",
             server.port()
         );
         client.write_all(request.as_bytes()).await.unwrap();

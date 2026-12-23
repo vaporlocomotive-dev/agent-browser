@@ -11046,7 +11046,7 @@ async fn handle_inspect(state: &mut DaemonState) -> Result<Value, String> {
     let proxy_handle = mgr.client.inspect_handle();
 
     let server = InspectServer::start(proxy_handle, target_id, chrome_hp).await?;
-    let url = format!("http://127.0.0.1:{}", server.port());
+    let url = server.entry_url();
     open_url_in_browser(&url);
 
     state.inspect_server = Some(server);

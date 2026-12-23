@@ -1735,6 +1735,31 @@ impl InspectProxyHandle {
     pub fn subscribe_raw(&self) -> broadcast::Receiver<RawCdpMessage> {
         self.raw_tx.subscribe()
     }
+
+    #[cfg(test)]
+    pub(crate) async fn test_stub(
+        raw_tx: broadcast::Sender<RawCdpMessage>,
+    ) -> Result<Self, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = tokio_tungstenite::accept_async(stream).await;
+            }
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .map_err(|e| e.to_string())?;
+        let (ws_tx, _) = ws.split();
+        let _ = server.await;
+        Ok(Self {
+            ws_tx: Arc::new(tokio::sync::Mutex::new(ws_tx)),
+            raw_tx,
+            closed: Arc::new(AtomicBool::new(false)),
+        })
+    }
 }
 
 /// Enable TCP SO_KEEPALIVE on the underlying socket of a WebSocket connection.

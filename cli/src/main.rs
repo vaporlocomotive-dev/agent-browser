@@ -5,6 +5,7 @@ mod chat;
 mod color;
 mod commands;
 mod connection;
+mod control_token;
 mod doctor;
 mod flags;
 mod install;
@@ -1009,7 +1010,7 @@ struct DashboardConfig {
 impl DashboardConfig {
     fn new(port: u16, allowed_origins: Vec<String>) -> Result<Self, String> {
         let access_token = if allowed_origins.is_empty() {
-            None
+            Some(control_token::load_or_create(&get_socket_dir())?)
         } else {
             Some(generate_dashboard_access_token()?)
         };
@@ -1029,11 +1030,9 @@ impl DashboardConfig {
     }
 
     fn has_valid_access_token(&self) -> bool {
-        self.allowed_origins.is_empty()
-            || self
-                .access_token
-                .as_deref()
-                .is_some_and(native::stream::is_valid_dashboard_access_token)
+        self.access_token
+            .as_deref()
+            .is_some_and(native::stream::is_valid_dashboard_access_token)
     }
 
     fn has_same_settings_as(&self, requested: &Self) -> bool {
@@ -1044,6 +1043,12 @@ impl DashboardConfig {
         let Some(token) = self.access_token.as_deref() else {
             return Vec::new();
         };
+        if self.allowed_origins.is_empty() {
+            return vec![format!(
+                "http://localhost:{}/#dashboard-access-token={token}",
+                self.port
+            )];
+        }
         self.allowed_origins
             .iter()
             .map(|origin| format!("{origin}/#dashboard-access-token={token}"))
@@ -1266,8 +1271,17 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
     };
 
     let socket_dir = get_socket_dir();
-    if !socket_dir.exists() {
-        let _ = fs::create_dir_all(&socket_dir);
+    if let Err(error) = control_token::ensure_private_dir(&socket_dir) {
+        if json_mode {
+            print_json_error(format!("Failed to create socket directory: {error}"));
+        } else {
+            eprintln!(
+                "{} Failed to create socket directory: {}",
+                color::error_indicator(),
+                error
+            );
+        }
+        exit(1);
     }
 
     let exe_path = match env::current_exe() {
@@ -1293,20 +1307,19 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
     );
     if requested_config.allowed_origins.is_empty() {
         cmd.env_remove("AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS");
-        cmd.env_remove("AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN");
     } else {
         cmd.env(
             "AGENT_BROWSER_DASHBOARD_ALLOWED_ORIGINS",
             requested_config.allowed_origins.join(","),
-        )
-        .env(
-            "AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN",
-            requested_config
-                .access_token
-                .as_deref()
-                .expect("generated above"),
         );
     }
+    cmd.env(
+        "AGENT_BROWSER_DASHBOARD_ACCESS_TOKEN",
+        requested_config
+            .access_token
+            .as_deref()
+            .expect("generated above"),
+    );
 
     #[cfg(unix)]
     {
@@ -1336,8 +1349,9 @@ fn run_dashboard_start(port: u16, allowed_origins: Vec<String>, json_mode: bool)
     {
         Ok(mut child) => {
             let pid = child.id();
-            let write_result = write_dashboard_config(&requested_config)
-                .and_then(|()| fs::write(&pid_path, pid.to_string()));
+            let write_result = write_dashboard_config(&requested_config).and_then(|()| {
+                control_token::write_private_file(&pid_path, pid.to_string().as_bytes())
+            });
             if let Err(error) = write_result {
                 let _ = child.kill();
                 remove_dashboard_sidecars();

@@ -711,7 +711,7 @@ fn build_chrome_args_in(
     } else {
         let dir =
             std::env::temp_dir().join(format!("agent-browser-chrome-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir)
+        crate::control_token::ensure_private_dir(&dir)
             .map_err(|e| format!("Failed to create temp profile dir: {}", e))?;
         args.push(format!("--user-data-dir={}", dir.display()));
         (dir.clone(), Some(dir))
@@ -2250,18 +2250,21 @@ pub fn copy_chrome_profile(
 ) -> Result<PathBuf, String> {
     let temp_dir =
         std::env::temp_dir().join(format!("agent-browser-profile-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&temp_dir)
+    crate::control_token::ensure_private_dir(&temp_dir)
         .map_err(|e| format!("Failed to create temp profile dir: {}", e))?;
 
     // Copy Local State (non-fatal if missing or unreadable)
     let local_state_src = user_data_dir.join("Local State");
-    if let Err(e) = std::fs::copy(&local_state_src, temp_dir.join("Local State")) {
+    let local_state_dst = temp_dir.join("Local State");
+    if let Err(e) = std::fs::copy(&local_state_src, &local_state_dst) {
         let _ = writeln!(
             std::io::stderr(),
             "Warning: could not copy Local State from {}: {}",
             local_state_src.display(),
             e
         );
+    } else {
+        let _ = crate::control_token::set_private_mode(&local_state_dst);
     }
 
     // Copy profile subdirectory
@@ -2292,7 +2295,7 @@ pub fn copy_chrome_profile(
     })();
     if let Some(bytes) = normalized {
         let candidate = dst_profile.join(format!(".Preferences-{}.tmp", uuid::Uuid::new_v4()));
-        if std::fs::write(&candidate, bytes).is_ok() {
+        if crate::control_token::write_private_file(&candidate, &bytes).is_ok() {
             let _ = std::fs::rename(&candidate, &preferences_path);
         }
         let _ = std::fs::remove_file(&candidate);
@@ -2306,7 +2309,7 @@ pub fn copy_chrome_profile(
 /// symlink. Individual file copy failures are logged to stderr but do not fail
 /// the operation.
 fn copy_dir_recursive(src: &Path, dst: &Path, deadline: std::time::Instant) -> Result<(), String> {
-    std::fs::create_dir_all(dst)
+    crate::control_token::ensure_private_dir(dst)
         .map_err(|e| format!("Failed to create directory {}: {}", dst.display(), e))?;
 
     let entries = std::fs::read_dir(src)
@@ -2373,6 +2376,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path, deadline: std::time::Instant) -> R
                 src_path.display(),
                 e
             );
+        } else {
+            let _ = crate::control_token::set_private_mode(&dst_path);
         }
     }
 
@@ -4861,5 +4866,60 @@ exec sleep 60
                 assert!(!outside.path().join("Preferences").exists());
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_chrome_profile_sets_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = tempfile::tempdir().unwrap();
+        let profile = src.path().join("Default");
+        std::fs::create_dir_all(profile.join("Sub")).unwrap();
+        std::fs::write(src.path().join("Local State"), b"{}").unwrap();
+        std::fs::set_permissions(
+            src.path().join("Local State"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let secret = profile.join("Sub").join("Cookies");
+        std::fs::write(&secret, b"secret").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let copied = copy_chrome_profile(
+            src.path(),
+            "Default",
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&copied).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(copied.join("Default/Sub"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(copied.join("Local State"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(copied.join("Default/Sub/Cookies"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(&copied);
     }
 }

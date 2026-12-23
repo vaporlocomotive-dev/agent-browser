@@ -41,7 +41,9 @@ let dashboardAccessToken: string | null | undefined;
 /**
  * Persist external-dashboard tokens only in a Secure, host-bound cookie so
  * HTTP and WebSocket requests authenticate without exposing the token in URLs.
- * Loopback HTTP requests do not require a token.
+ * On plain HTTP loopback, keep the token in memory only and attach it per
+ * request via header (or query parameter on WebSocket upgrades, since the
+ * browser WebSocket API cannot set custom headers).
  */
 export function initializeDashboardAccessToken(): void {
   dashboardAccessToken ??= getDashboardAccessToken();
@@ -55,14 +57,27 @@ export function initializeDashboardAccessToken(): void {
   document.cookie = `${ACCESS_TOKEN_COOKIE}=${encodeURIComponent(dashboardAccessToken)}; Path=/; SameSite=Strict; Secure`;
 }
 
+/** Return authentication headers for dashboard API fetch requests. */
+export function getDashboardAuthHeaders(): Record<string, string> {
+  if (dashboardAccessToken === undefined) {
+    dashboardAccessToken = getDashboardAccessToken();
+  }
+  if (!dashboardAccessToken) return {};
+  return { "X-Agent-Browser-Token": dashboardAccessToken };
+}
+
 /** Build the same-origin per-session tabs endpoint proxied through the dashboard. */
 export function getSessionTabsPath(port: number): string {
   assertValidPort(port);
   return `/api/session/${port}/tabs`;
 }
 
-/** Build the same-origin WebSocket URL for a session stream. */
-export function getSessionStreamUrl(port: number): string {
+/**
+ * Build the same-origin WebSocket URL for a session stream.
+ * Pass `includeToken = true` only when opening the WebSocket on plain HTTP
+ * loopback, never when displaying the URL in UI text.
+ */
+export function getSessionStreamUrl(port: number, includeToken = false): string {
   assertValidPort(port);
   const streamPath = `/api/session/${port}/stream`;
   if (typeof window === "undefined") {
@@ -70,7 +85,16 @@ export function getSessionStreamUrl(port: number): string {
   }
 
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${window.location.host}${streamPath}`;
+  const baseUrl = `${protocol}//${window.location.host}${streamPath}`;
+  if (includeToken && window.location.protocol !== "https:") {
+    if (dashboardAccessToken === undefined) {
+      dashboardAccessToken = getDashboardAccessToken();
+    }
+    if (dashboardAccessToken) {
+      return `${baseUrl}?token=${encodeURIComponent(dashboardAccessToken)}`;
+    }
+  }
+  return baseUrl;
 }
 
 function assertDashboardApiPath(path: string): asserts path is string {

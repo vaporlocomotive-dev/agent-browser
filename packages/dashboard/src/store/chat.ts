@@ -7,6 +7,8 @@ import { useCallback } from "react";
 import { Chat } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
 
+import { getDashboardAuthHeaders } from "@/lib/dashboard-routes";
+
 function getChatStatusUrl(): string {
   return "/api/chat/status";
 }
@@ -49,6 +51,7 @@ export function getChat(session: string): Chat<UIMessage> {
       messages: loadMessages(session),
       transport: new DefaultChatTransport({
         api: getChatApiUrl(),
+        headers: () => getDashboardAuthHeaders(),
         body: () => ({ session, model: selectedChatModel }),
       }),
       onFinish: ({ messages }) => {
@@ -99,7 +102,9 @@ export function useChatStatusSync() {
   const fetchStatus = useAtomCallback(
     useCallback(async (_get, set) => {
       try {
-        const resp = await fetch(getChatStatusUrl());
+        const resp = await fetch(getChatStatusUrl(), {
+          headers: getDashboardAuthHeaders(),
+        });
         if (resp.ok) {
           const data = await resp.json();
           set(chatEnabledAtom, !!data.enabled);
@@ -109,7 +114,9 @@ export function useChatStatusSync() {
         set(chatEnabledAtom, false);
       }
       try {
-        const resp = await fetch(getModelsApiUrl());
+        const resp = await fetch(getModelsApiUrl(), {
+          headers: getDashboardAuthHeaders(),
+        });
         if (resp.ok) {
           const data = await resp.json();
           if (Array.isArray(data?.data)) {

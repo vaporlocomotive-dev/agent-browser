@@ -129,7 +129,7 @@ export function useStreamSync(port: number) {
     if (port <= 0) return;
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
 
-    const ws = new WebSocket(getSessionStreamUrl(port));
+    const ws = new WebSocket(getSessionStreamUrl(port, true));
     wsRef.current = ws;
     setWsRef(ws);
 

@@ -411,7 +411,7 @@ fn get_port_path(session: &str) -> PathBuf {
     SessionFile::Port.path(session)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn port_identity_for_session(session: &str) -> String {
     if let Ok(namespace) = env::var("AGENT_BROWSER_NAMESPACE") {
         let namespace = sanitize_session_component(&namespace);
@@ -422,7 +422,7 @@ fn port_identity_for_session(session: &str) -> String {
     session.to_string()
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub fn get_port_for_session(session: &str) -> u16 {
     let mut hash: i32 = 0;
     for c in port_identity_for_session(session).chars() {
@@ -997,7 +997,7 @@ struct SpawnLock {
 impl SpawnLock {
     fn acquire(session: &str) -> Result<Self, String> {
         let socket_dir = get_socket_dir();
-        fs::create_dir_all(&socket_dir)
+        crate::control_token::ensure_private_dir(&socket_dir)
             .map_err(|e| format!("Failed to create socket directory: {}", e))?;
         let path = SessionFile::Lock.path_in(&socket_dir, session);
         let file = open_lock_file(&path)?;
@@ -1245,12 +1245,10 @@ fn ensure_daemon_locked(session: &str, opts: &DaemonOptions) -> Result<DaemonRes
     // Clean up any stale socket/pid files before starting fresh
     cleanup_stale_files(session);
 
-    // Ensure socket directory exists
+    // Ensure socket directory exists with owner-only permissions on Unix.
     let socket_dir = get_socket_dir();
-    if !socket_dir.exists() {
-        fs::create_dir_all(&socket_dir)
-            .map_err(|e| format!("Failed to create socket directory: {}", e))?;
-    }
+    crate::control_token::ensure_private_dir(&socket_dir)
+        .map_err(|e| format!("Failed to create socket directory: {}", e))?;
 
     // Pre-flight check: Validate socket path length (Unix limit is 104 bytes including null terminator)
     #[cfg(unix)]
@@ -1671,7 +1669,14 @@ fn wire_default_timeout(cmd: &Value) -> Option<u64> {
 }
 
 fn send_command_once(cmd: &Value, session: &str) -> Result<Response, SendError> {
-    let mut json_str = serde_json::to_string(cmd).map_err(|e| SendError::NotSent(e.to_string()))?;
+    let token =
+        crate::control_token::load_or_create(&get_socket_dir()).map_err(SendError::NotSent)?;
+    let mut authed_cmd = cmd.clone();
+    if let Some(obj) = authed_cmd.as_object_mut() {
+        obj.insert("token".to_string(), Value::String(token));
+    }
+    let mut json_str =
+        serde_json::to_string(&authed_cmd).map_err(|e| SendError::NotSent(e.to_string()))?;
     json_str.push('\n');
 
     let stream = connect(session).map_err(SendError::NotSent)?;

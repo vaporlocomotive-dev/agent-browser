@@ -274,6 +274,7 @@ pub(super) async fn accept_loop(
     recording: Arc<Mutex<bool>>,
     mut shutdown_rx: watch::Receiver<bool>,
     session_name: String,
+    auth_token: Arc<str>,
 ) {
     let session_name: Arc<str> = Arc::from(session_name);
     // Invariant: every per-connection task is owned here, never detached, so
@@ -311,6 +312,7 @@ pub(super) async fn accept_loop(
                 let rec = recording.clone();
                 let shutdown_rx = shutdown_rx.clone();
                 let sn = session_name.clone();
+                let auth_token = auth_token.clone();
 
                 connections.spawn(async move {
                     handle_connection(
@@ -333,6 +335,7 @@ pub(super) async fn accept_loop(
                         rec,
                         shutdown_rx,
                         sn,
+                        auth_token,
                     )
                     .await;
                 });
@@ -375,6 +378,7 @@ async fn handle_connection(
     recording: Arc<Mutex<bool>>,
     shutdown_rx: watch::Receiver<bool>,
     session_name: Arc<str>,
+    auth_token: Arc<str>,
 ) {
     let mut buf = [0u8; 4096];
     let n = match stream.peek(&mut buf).await {
@@ -405,6 +409,7 @@ async fn handle_connection(
             last_engine,
             recording,
             shutdown_rx,
+            auth_token,
         )
         .await;
     } else {
@@ -416,6 +421,7 @@ async fn handle_connection(
             &client_count,
             &firefox_tabs,
             &session_name,
+            &auth_token,
         )
         .await;
     }
@@ -445,6 +451,7 @@ async fn handle_ws_client(
     last_engine: Arc<RwLock<String>>,
     recording: Arc<Mutex<bool>>,
     mut shutdown_rx: watch::Receiver<bool>,
+    auth_token: Arc<str>,
 ) {
     let callback =
         |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
@@ -465,6 +472,38 @@ async fn handle_ws_client(
                         "Origin not allowed".to_string(),
                     ));
                 *reject.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+                return Err(reject);
+            }
+            let header_token = req
+                .headers()
+                .get(crate::control_token::CONTROL_TOKEN_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    req.headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| {
+                            let (scheme, cred) = v.split_once(' ')?;
+                            let cred = cred.trim();
+                            (scheme.eq_ignore_ascii_case("bearer") && !cred.is_empty())
+                                .then_some(cred)
+                        })
+                });
+            let query_token = req
+                .uri()
+                .path_and_query()
+                .and_then(|pq| crate::control_token::extract_query_token(pq.as_str()));
+            let token_ok = header_token.or(query_token).is_some_and(|provided| {
+                crate::control_token::constant_time_eq(&auth_token, provided)
+            });
+            if !token_ok {
+                let mut reject =
+                    tokio_tungstenite::tungstenite::handshake::server::ErrorResponse::new(Some(
+                        "Unauthorized: missing or invalid control token".to_string(),
+                    ));
+                *reject.status_mut() =
+                    tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED;
                 return Err(reject);
             }
             Ok(resp)
