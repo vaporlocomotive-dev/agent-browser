@@ -55,11 +55,15 @@ impl Daemon {
     }
 
     fn request_shutdown(&self) {
+        let token = fs::read_to_string(self.dir.path().join(".control-token"))
+            .expect("daemon control token should exist");
+        let token = token.trim();
         let mut stream = UnixStream::connect(self.path("sock")).unwrap();
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-        stream
-            .write_all(b"{\"id\":\"t\",\"action\":\"__agent_browser_internal_shutdown\"}\n")
-            .unwrap();
+        let payload = format!(
+            "{{\"id\":\"t\",\"action\":\"__agent_browser_internal_shutdown\",\"token\":\"{token}\"}}\n"
+        );
+        stream.write_all(payload.as_bytes()).unwrap();
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
         assert!(line.contains("\"t\""), "unexpected response: {line}");

@@ -68,8 +68,12 @@ impl Session {
 
     /// One request and response line on the daemon socket, without the CLI's
     /// parser in the way.
-    fn send(&self, request: Value) -> String {
-        let socket = self.tmp.path().join("sock").join(format!("{SESSION}.sock"));
+    fn send(&self, mut request: Value) -> String {
+        let sock_dir = self.tmp.path().join("sock");
+        let token = fs::read_to_string(sock_dir.join(".control-token"))
+            .expect("daemon control token should exist");
+        request["token"] = json!(token.trim());
+        let socket = sock_dir.join(format!("{SESSION}.sock"));
         let mut stream = UnixStream::connect(&socket)
             .unwrap_or_else(|e| panic!("no daemon at {}: {e}", socket.display()));
         stream
