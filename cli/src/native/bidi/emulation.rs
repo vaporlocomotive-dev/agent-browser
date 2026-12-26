@@ -911,10 +911,7 @@ mod tests {
         .await
         .unwrap();
         let server = Arc::new(server);
-        let (mut client, _) =
-            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/", server.port()))
-                .await
-                .unwrap();
+        let mut client = server.connect_test_client("/").await.unwrap();
         let initial = client.next().await.unwrap().unwrap().into_text().unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&initial).unwrap()["type"],
