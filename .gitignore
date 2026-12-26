@@ -73,3 +73,19 @@ next-env.d.ts
 
 # Output of the native parity tests
 cli/test-parity-state.json.enc
+
+# Browser session artifacts and captures
+.agent-browser/
+*.har
+*cookies*.txt
+*cookies*.json
+*cookies*.curl
+*cookies*.sqlite*
+auth-state.json
+*.auth-state.json
+oauth-state.json
+storage-state.json
+*.storage-state.json
+*chrome-profile*/
+*browser-profile*/
+user-data-dir/

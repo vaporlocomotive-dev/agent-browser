@@ -276,6 +276,8 @@ pub struct StreamServer {
     shutdown_tx: watch::Sender<bool>,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     cdp_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    #[cfg(test)]
+    auth_token: Arc<str>,
 }
 
 impl StreamServer {
@@ -528,6 +530,8 @@ impl StreamServer {
         let frame_watch_accept = frame_watch_rx.clone();
         let firefox_live_accept = firefox_live.clone();
         let auth_token: Arc<str> = Arc::from(auth_token);
+        #[cfg(test)]
+        let test_auth_token = Arc::clone(&auth_token);
         let accept_task = tokio::spawn(async move {
             websocket::accept_loop(
                 listener,
@@ -609,6 +613,8 @@ impl StreamServer {
                 shutdown_tx,
                 accept_task: Mutex::new(Some(accept_task)),
                 cdp_task: Mutex::new(Some(cdp_task)),
+                #[cfg(test)]
+                auth_token: test_auth_token,
             },
             client_slot,
         ))
@@ -616,6 +622,21 @@ impl StreamServer {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_ws_request(
+        &self,
+    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://127.0.0.1:{}", self.port)
+            .into_client_request()
+            .expect("valid stream websocket URL");
+        request.headers_mut().insert(
+            crate::control_token::CONTROL_TOKEN_HEADER,
+            self.auth_token.parse().expect("valid control token header"),
+        );
+        request
     }
 
     /// Broadcast a raw frame string (legacy). The caller owns the payload, so

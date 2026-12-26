@@ -42,7 +42,7 @@ fn unused_loopback_port() -> u16 {
         .port()
 }
 
-fn wait_for_dashboard(address: SocketAddr, host: &str, origin: &str) -> String {
+fn wait_for_dashboard(address: SocketAddr, host: &str, origin: &str, token: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match TcpStream::connect_timeout(&address, Duration::from_millis(100)) {
@@ -50,7 +50,7 @@ fn wait_for_dashboard(address: SocketAddr, host: &str, origin: &str) -> String {
                 stream
                     .write_all(
                         format!(
-                            "GET /api/sessions HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nConnection: close\r\n\r\n"
+                            "GET /api/sessions HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nX-Agent-Browser-Token: {token}\r\nConnection: close\r\n\r\n"
                         )
                         .as_bytes(),
                     )
@@ -183,11 +183,18 @@ fn dashboard_listens_on_and_authorizes_ipv6_loopback() {
 
     let started = run_dashboard(&tmp, &["dashboard", "start", "--port", &port_arg, "--json"]);
     assert!(started.status.success());
+    let config: Value =
+        serde_json::from_slice(&std::fs::read(socket_dir(&tmp).join("dashboard.config")).unwrap())
+            .unwrap();
+    let token = config["access_token"]
+        .as_str()
+        .expect("dashboard access token should be stored in dashboard.config");
 
     let response = wait_for_dashboard(
         SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
         &format!("[::1]:{port}"),
         &format!("http://[::1]:{port}"),
+        token,
     );
     assert!(
         response.starts_with("HTTP/1.1 200 OK"),

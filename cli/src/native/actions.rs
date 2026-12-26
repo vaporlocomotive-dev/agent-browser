@@ -26460,10 +26460,9 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let (mut ws, _) =
-            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", server.port()))
-                .await
-                .unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(server.test_ws_request())
+            .await
+            .unwrap();
         let server = Arc::new(server);
         state.stream_server = Some(Arc::clone(&server));
         let cmd = json!({
