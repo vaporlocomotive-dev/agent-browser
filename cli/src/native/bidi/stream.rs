@@ -479,7 +479,7 @@ mod tests {
         server: &StreamServer,
     ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
     {
-        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", server.port()))
+        let (ws, _) = tokio_tungstenite::connect_async(server.test_ws_request())
             .await
             .expect("dashboard should connect");
         ws
