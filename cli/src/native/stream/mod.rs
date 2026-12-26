@@ -276,6 +276,8 @@ pub struct StreamServer {
     shutdown_tx: watch::Sender<bool>,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     cdp_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    #[cfg(test)]
+    auth_token: Arc<str>,
 }
 
 impl StreamServer {
@@ -528,6 +530,7 @@ impl StreamServer {
         let frame_watch_accept = frame_watch_rx.clone();
         let firefox_live_accept = firefox_live.clone();
         let auth_token: Arc<str> = Arc::from(auth_token);
+        let auth_token_accept = auth_token.clone();
         let accept_task = tokio::spawn(async move {
             websocket::accept_loop(
                 listener,
@@ -548,7 +551,7 @@ impl StreamServer {
                 recording_clone,
                 accept_shutdown_rx,
                 session_name_clone,
-                auth_token,
+                auth_token_accept,
             )
             .await;
         });
@@ -609,6 +612,8 @@ impl StreamServer {
                 shutdown_tx,
                 accept_task: Mutex::new(Some(accept_task)),
                 cdp_task: Mutex::new(Some(cdp_task)),
+                #[cfg(test)]
+                auth_token,
             },
             client_slot,
         ))
@@ -616,6 +621,31 @@ impl StreamServer {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn connect_test_client(
+        &self,
+        target: &str,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio_tungstenite::tungstenite::Error,
+    > {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://127.0.0.1:{}{target}", self.port)
+            .into_client_request()
+            .expect("valid test websocket request");
+        request.headers_mut().insert(
+            crate::control_token::CONTROL_TOKEN_HEADER,
+            self.auth_token
+                .as_ref()
+                .parse()
+                .expect("valid control token header"),
+        );
+        let (ws, _) = tokio_tungstenite::connect_async(request).await?;
+        Ok(ws)
     }
 
     /// Broadcast a raw frame string (legacy). The caller owns the payload, so

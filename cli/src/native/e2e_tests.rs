@@ -29584,9 +29584,7 @@ async fn e2e_firefox_stream_tabs_follow_tab_commands() {
     state.stream_client = Some(client_slot);
     state.stream_server = Some(Arc::clone(&server));
     launch_firefox(&mut state, json!({})).await;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", server.port()))
-        .await
-        .unwrap();
+    let mut ws = server.connect_test_client("/").await.unwrap();
     let tabs = next_tabs(&mut ws, Value::is_array).await;
     assert_eq!(tabs.as_array().unwrap().len(), 1);
     assert_eq!(tabs[0]["tabId"], "t1");

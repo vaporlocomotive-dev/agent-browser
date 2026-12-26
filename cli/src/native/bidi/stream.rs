@@ -479,10 +479,10 @@ mod tests {
         server: &StreamServer,
     ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
     {
-        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", server.port()))
+        server
+            .connect_test_client("/")
             .await
-            .expect("dashboard should connect");
-        ws
+            .expect("dashboard should connect")
     }
 
     fn asked(calls: &crate::native::bidi::session::tests::Calls, method: &str) -> usize {
